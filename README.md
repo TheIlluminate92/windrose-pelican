@@ -4,6 +4,12 @@ An unofficial adapter for the publisher's native Linux Windrose dedicated server
 
 ## Deployment
 
+For a fresh default world, the [stock Ubuntu egg candidate](egg-windrose-linux-stock.yaml)
+uses Pelican's existing Yolk and Direct IP. See the
+[submission comparison](PELICAN-SUBMISSION.md#stock-ubuntu-alternative)
+for the cold-install results, publisher shutdown behavior and pending
+client and recovery checks.
+
 The registry workflow builds and tests an adapter-only runtime. Import [the registry egg](egg-windrose-linux-registry.yaml), create a server and start it from Pelican. During installation, the egg fetches and verifies the publisher's original Linux game layer directly from Docker Hub. The GHCR image contains the adapter and runtime dependencies. The game files live in the server volume.
 
 Both the installer and runtime references are pinned to the [verified public GHCR build](https://github.com/TheIlluminate92/windrose-pelican/actions/runs/45924264396).
