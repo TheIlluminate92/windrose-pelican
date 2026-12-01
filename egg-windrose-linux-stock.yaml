@@ -1,0 +1,269 @@
+_comment: 'DO NOT EDIT: FILE GENERATED AUTOMATICALLY BY PANEL'
+meta:
+  version: PLCN_v3
+  update_url: null
+name: Windrose (Native Linux, stock Ubuntu)
+author: Pelican Windrose contributors
+uuid: 5f545707-9066-4050-a43e-8425d3879e36
+description: Native Linux amd64 using Pelican stock Ubuntu. Direct IP uses the primary
+  allocation. A fresh world uses publisher defaults. Native backup staging uses /tmp.
+  This publisher build can exit 139 on regular stop.
+icon: null
+tags: {}
+features: {}
+docker_images:
+  Pelican Ubuntu amd64: ghcr.io/pelican-eggs/yolks@sha256:3ac7672afa1841a6ee73a4f797d0b7681d5a778579806b9d533894ef49470010
+file_denylist: {}
+startup_commands:
+  Default: cd .windrose-game && TMPDIR=/tmp ./R5/Binaries/Linux/WindroseServer-Linux-Shipping
+    R5
+config:
+  files:
+    R5/ServerDescription.json:
+      parser: json
+      find:
+        ServerDescription_Persistent.ServerName: '{{server.environment.SERVER_NAME}}'
+        ServerDescription_Persistent.IsPasswordProtected: '{{server.environment.IS_PASSWORD_PROTECTED}}'
+        ServerDescription_Persistent.Password: '{{server.environment.SERVER_PASSWORD}}'
+        ServerDescription_Persistent.MaxPlayerCount: '{{server.environment.MAX_PLAYERS}}'
+        ServerDescription_Persistent.DirectConnectionServerPort: '{{server.allocations.default.port}}'
+        ServerDescription_Persistent.UseDirectConnection: true
+        ServerDescription_Persistent.DirectConnectionProxyAddress: '{{server.environment.DIRECT_BIND_ADDRESS}}'
+        ServerDescription_Persistent.AutoLoadLatestBackupIfHasBroken: '{{server.environment.AUTO_LOAD_LATEST_BACKUP}}'
+  startup:
+    done: 'LogGlobalStatus: LoadMap Load map complete /Game/Maps/GYM/Genlandia/GenlandiaMulty'
+  logs: {}
+  stop: ^C
+scripts:
+  installation:
+    script: |
+      #!/bin/bash
+      set -e
+      if ! command -v python3 >/dev/null; then
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 ca-certificates
+      fi
+      python3 -E -B -c 'import tarfile; assert hasattr(tarfile, "data_filter")'
+      python3 -E -B - /mnt/server <<'WINDROSE_PUBLISHER_PY'
+      """Install Windrose from the original, digest-pinned public publisher layer."""
+
+      import copy
+      import hashlib
+      import json
+      import os
+      import sys
+      import tarfile
+      import tempfile
+      import urllib.error
+      import urllib.parse
+      import urllib.request
+      from pathlib import Path, PurePosixPath
+
+      REPO = "windroseserver/windroseserver"
+      LAYER = "d9ce14ee610d68bb2068359a568305f8b9b351834fb11d959f584022628c7b25"
+      SIZE = 2118970930
+      PREFIX = "home/ue_user/app/"
+      BINARY = "R5/Binaries/Linux/WindroseServer-Linux-Shipping"
+
+
+      class NoRedirect(urllib.request.HTTPRedirectHandler):
+          def redirect_request(self, request, response, code, message, headers, url):
+              return None
+
+
+      def download(target):
+          # Registry credentials never go to the redirected download host.
+          token_url = "https://auth.docker.io/token?" + urllib.parse.urlencode({
+              "service": "registry.docker.io",
+              "scope": f"repository:{REPO}:pull",
+          })
+          with urllib.request.urlopen(token_url, timeout=30) as response:
+              token = json.loads(response.read(65536))["token"]
+          registry = urllib.request.Request(
+              f"https://registry-1.docker.io/v2/{REPO}/blobs/sha256:{LAYER}",
+              headers={"Authorization": "Bearer " + token},
+          )
+          opener = urllib.request.build_opener(NoRedirect())
+          try:
+              response = opener.open(registry, timeout=60)
+          except urllib.error.HTTPError as exc:
+              if exc.code not in (302, 303, 307, 308):
+                  raise
+              location = exc.headers.get("Location", "")
+              if urllib.parse.urlsplit(location).scheme != "https":
+                  raise ValueError("Registry returned an invalid publisher download URL.") from None
+              response = urllib.request.urlopen(location, timeout=60)
+          digest = hashlib.sha256()
+          seen = 0
+          with response, target.open("xb") as out:
+              while chunk := response.read(1024 * 1024):
+                  seen += len(chunk)
+                  if seen > SIZE:
+                      raise ValueError("Publisher layer exceeds its pinned size.")
+                  digest.update(chunk)
+                  out.write(chunk)
+          if seen != SIZE or digest.hexdigest() != LAYER:
+              raise ValueError("Publisher layer did not match its pinned size and digest.")
+
+
+      def extract_game(archive, destination):
+          with tarfile.open(archive, "r:gz") as game:
+              for member in game:
+                  name = member.name.removeprefix("./").lstrip("/")
+                  if not name.startswith(PREFIX):
+                      continue
+                  path = PurePosixPath(name[len(PREFIX):])
+                  if path == PurePosixPath("."):
+                      continue
+                  if ".." in path.parts:
+                      raise ValueError("Unsafe publisher game path.")
+                  if path.parts[:2] in (("R5", "Saved"), ("R5", "ServerDescription.json")):
+                      continue
+                  # The pinned publisher copy layer only contains directories and regular files.
+                  if not (member.isdir() or member.isfile()):
+                      raise ValueError("Unsupported publisher game archive entry.")
+                  entry = copy.copy(member)
+                  entry.name = str(path)
+                  game.extract(entry, destination, filter="data")
+          executable = destination / BINARY
+          if not executable.is_file() or not os.access(executable, os.X_OK):
+              raise ValueError("The publisher's Linux game executable is missing or not executable.")
+          crashpad = destination / "R5/Plugins/3rdParty/Sentry/Binaries/Linux/crashpad_handler"
+          if crashpad.is_file():
+              crashpad.chmod(crashpad.stat().st_mode | 0o111)
+          (destination / "R5/Saved").symlink_to("../../R5/Saved")
+          (destination / "R5/ServerDescription.json").symlink_to("../../R5/ServerDescription.json")
+          (destination / ".publisher-layer").write_text(LAYER + "\n", encoding="utf-8")
+
+
+      def install(destination):
+          game = destination / ".windrose-game"
+          if game.exists() or game.is_symlink():
+              if not game.is_symlink() and (game / ".publisher-layer").read_text().strip() == LAYER and os.access(game / BINARY, os.X_OK):
+                  return
+              raise ValueError("An existing game install did not match the pinned layer.")
+          with tempfile.TemporaryDirectory(prefix=".windrose-install-", dir=destination) as temporary:
+              path = Path(temporary)
+              layer = path / "publisher.tar.gz"
+              download(layer)
+              extracted = path / "game"
+              extracted.mkdir()
+              extract_game(layer, extracted)
+              extracted.rename(game)
+
+
+      if __name__ == "__main__":
+          try:
+              install(Path(sys.argv[1]).resolve(strict=True))
+          except (OSError, ValueError, KeyError, tarfile.TarError) as exc:
+              # Avoid including registry headers, signed redirect URLs or tokens in logs.
+              print(f"Windrose publisher installation failed: {type(exc).__name__}", file=sys.stderr)
+              raise SystemExit(1) from None
+          print("Windrose publisher Linux files installed from the verified layer.")
+      WINDROSE_PUBLISHER_PY
+      mkdir -p /mnt/server/R5/Saved
+      config=/mnt/server/R5/ServerDescription.json
+      if [ -L "$config" ]; then
+          echo 'Windrose server configuration must be a regular file.' >&2
+          exit 1
+      fi
+      if [ ! -f "$config" ]; then
+          umask 077
+          cat > "$config" <<'WINDROSE_CONFIG'
+      {
+        "Version": 1,
+        "DeploymentId": "",
+        "ServerDescription_Persistent": {
+          "PersistentServerId": "",
+          "InviteCode": "",
+          "IsPasswordProtected": true,
+          "Password": "",
+          "ServerName": "Windrose",
+          "WorldIslandId": "",
+          "MaxPlayerCount": 4,
+          "UserSelectedRegion": "",
+          "P2pProxyAddress": "0.0.0.0",
+          "UseDirectConnection": true,
+          "DirectConnectionServerAddress": "",
+          "DirectConnectionServerPort": 25562,
+          "DirectConnectionProxyAddress": "0.0.0.0",
+          "AutoLoadLatestBackupIfHasBroken": true,
+          "CanLaunchMultipleServerInstances": false
+        }
+      }
+      WINDROSE_CONFIG
+      fi
+    container: ghcr.io/pelican-eggs/yolks@sha256:3ac7672afa1841a6ee73a4f797d0b7681d5a778579806b9d533894ef49470010
+    entrypoint: bash
+variables:
+- name: '[NETWORK] Direct Bind Address'
+  description: IPv4 address inside the game container. Keep 0.0.0.0 for normal Pelican
+    port forwarding.
+  env_variable: DIRECT_BIND_ADDRESS
+  default_value: 0.0.0.0
+  user_viewable: true
+  user_editable: true
+  rules:
+  - required
+  - ipv4
+  sort: 4
+- name: '[SERVER] Max Players'
+  description: |-
+    Maximum simultaneous players allowed. Up to 4 is recommended for best performance; 10 players is
+    supported with adequate hardware (>=16 GB RAM).
+  env_variable: MAX_PLAYERS
+  default_value: 4
+  user_viewable: true
+  user_editable: true
+  rules:
+  - required
+  - integer
+  - min:1
+  - max:10
+  sort: 7
+- name: '[SERVER] Password Protected'
+  description: Set to true to require a password to join, false for open access.
+  env_variable: IS_PASSWORD_PROTECTED
+  default_value: true
+  user_viewable: true
+  user_editable: true
+  rules:
+  - required
+  - string
+  - in:true,false
+  sort: 5
+- name: '[SERVER] Server Name'
+  description: The display name of your server shown to players in the browser.
+  env_variable: SERVER_NAME
+  default_value: Windrose
+  user_viewable: true
+  user_editable: true
+  rules:
+  - required
+  - string
+  - max:64
+  sort: 1
+- name: '[SERVER] Server Password'
+  description: Join password, up to 31 characters. Used when Password Protected is
+    set to true.
+  env_variable: SERVER_PASSWORD
+  default_value: ''
+  user_viewable: true
+  user_editable: true
+  rules:
+  - nullable
+  - string
+  - max:31
+  sort: 6
+- name: '[WORLD] Recover From Latest Backup'
+  description: Allow Windrose to try its latest native backup if the selected save
+    is damaged at startup.
+  env_variable: AUTO_LOAD_LATEST_BACKUP
+  default_value: true
+  user_viewable: true
+  user_editable: true
+  rules:
+  - required
+  - string
+  - in:true,false
+  sort: 8
